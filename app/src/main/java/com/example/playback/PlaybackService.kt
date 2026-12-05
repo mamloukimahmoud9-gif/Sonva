@@ -90,7 +90,8 @@ class PlaybackService : MediaSessionService() {
       session = session,
       notificationUpdater = ::updateForegroundNotification,
       hasPcmTap = true,
-      hasDirectDsp = true,
+      hasDirectDsp = false,
+      usePegelOnly = true,
     )
 
     startForeground(NOTIFICATION_ID, buildNotification(MediaEngineHolder.currentTrackOrNull()))
@@ -110,7 +111,6 @@ class PlaybackService : MediaSessionService() {
           .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
           .setAudioProcessors(
             arrayOf(
-              MediaEngineHolder.dspAudioProcessor,
               MediaEngineHolder.pcmTapProcessor,
             )
           )

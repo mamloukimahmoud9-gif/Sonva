@@ -61,6 +61,9 @@ object MediaEngineHolder {
   private var virtualizer: Virtualizer? = null
   val visualizerEngine = AndroidVisualizerEngine()
 
+  val pegelCoordinator = PegelAudioCoordinator()
+  val pegelStatus: StateFlow<PegelRuntimeStatus> = pegelCoordinator.status
+
   @OptIn(UnstableApi::class)
   val dspAudioProcessor = SonvaDspAudioProcessor()
 
@@ -75,6 +78,7 @@ object MediaEngineHolder {
 
   private var currentEqState = EqualizerState()
   @Volatile private var hasDirectDspPipeline = false
+  @Volatile private var usePegelOnlyMode = false
   @Volatile private var visualizerRequested = false
   private var queueEntries: List<QueueEntry> = emptyList()
   @Volatile var currentQueueSource: QueueSource = QueueSource.UNKNOWN
@@ -112,6 +116,7 @@ object MediaEngineHolder {
     notificationUpdater: () -> Unit,
     hasPcmTap: Boolean = false,
     hasDirectDsp: Boolean = false,
+    usePegelOnly: Boolean = false,
   ) {
     val ctx = context.applicationContext
     appContext = ctx
@@ -119,8 +124,19 @@ object MediaEngineHolder {
     mediaSession = session
     onNotificationUpdate = notificationUpdater
     visualizerEngine.hasPcmPipeline = hasPcmTap
-    hasDirectDspPipeline = hasDirectDsp
-    dspAudioProcessor.updateState(currentEqState)
+    hasDirectDspPipeline = hasDirectDsp && !usePegelOnly
+    usePegelOnlyMode = usePegelOnly
+    if (usePegelOnly) {
+      exoPlayer.volume = 1f
+      pegelCoordinator.initialize(
+        packageName = ctx.packageName,
+        audioSessionId = exoPlayer.audioSessionId,
+        eqState = currentEqState,
+        playing = exoPlayer.isPlaying,
+      )
+    } else {
+      dspAudioProcessor.updateState(currentEqState)
+    }
 
     favoriteIds = MediaPreferences.loadFavorites(ctx)
     repeatMode = MediaPreferences.loadRepeatMode(ctx)
@@ -140,18 +156,32 @@ object MediaEngineHolder {
       }
       mainHandler.post {
         currentEqState = eq
-        dspAudioProcessor.updateState(eq)
-        attachAudioEffects(exoPlayer.audioSessionId)
+        exoPlayer.volume = resolvedPlayerVolume(usePegelOnlyMode, eq)
+        if (usePegelOnlyMode) {
+          pegelCoordinator.updateEqualizerState(eq)
+          syncVisualizerPipeline()
+        } else {
+          dspAudioProcessor.updateState(eq)
+          attachAudioEffects(exoPlayer.audioSessionId)
+        }
         emitPlaybackState()
       }
     }
 
     exoPlayer.addListener(object : Player.Listener {
       override fun onAudioSessionIdChanged(audioSessionId: Int) {
-        attachAudioEffects(audioSessionId)
+        if (usePegelOnlyMode) {
+          pegelCoordinator.onAudioSessionIdChanged(audioSessionId)
+          syncVisualizerPipeline()
+        } else {
+          attachAudioEffects(audioSessionId)
+        }
       }
 
       override fun onIsPlayingChanged(isPlaying: Boolean) {
+        if (usePegelOnlyMode) {
+          pegelCoordinator.onPlayingChanged(isPlaying)
+        }
         if (isPlaying) {
           VideoPlaybackEngine.pauseIfPlaying()
           val current = currentTrackOrNull()
@@ -184,6 +214,13 @@ object MediaEngineHolder {
       }
 
       override fun onPlaybackStateChanged(playbackState: Int) {
+        if (usePegelOnlyMode) {
+          when (playbackState) {
+            Player.STATE_ENDED -> pegelCoordinator.onPlaybackEnded()
+            Player.STATE_IDLE -> pegelCoordinator.onPlaybackStopped()
+            else -> pegelCoordinator.checkControlHealth()
+          }
+        }
         emitPlaybackState()
         onNotificationUpdate?.invoke()
       }
@@ -197,6 +234,7 @@ object MediaEngineHolder {
   fun releaseAudioEffects() {
     pcmTapProcessor.tapEnabled = false
     visualizerEngine.release()
+    pegelCoordinator.shutdown()
     releaseDynamicsProcessing()
     runCatching { equalizer?.release() }
     runCatching { bassBoost?.release() }
@@ -223,20 +261,35 @@ object MediaEngineHolder {
     }
   }
 
+  /**
+   * Resolves the linear `ExoPlayer.volume`.
+   *
+   * In Pegel-only mode (`usePegelOnly = true`), `ExoPlayer.volume` is pinned to `1f` regardless of
+   * `EqualizerState.enabled` or legacy `masterVolume` (which defaults to `0.7f`), preventing an
+   * unintended -3.1 dB pre-attenuation and level jump when toggling the equalizer. Legacy
+   * `masterVolume` temporarily has no effect in Pegel mode until `EqualizerScreen` is rebuilt.
+   */
+  internal fun resolvedPlayerVolume(usePegelOnly: Boolean, state: EqualizerState): Float =
+    resolveSonvaPlayerVolume(usePegelOnly, state)
+
   @OptIn(UnstableApi::class)
   fun applyEqualizerState(state: EqualizerState, persist: Boolean = true) {
     currentEqState = state
-    dspAudioProcessor.updateState(state)
-    player?.volume = if (state.enabled) state.masterVolume.coerceIn(0f, 1f) else 1f
-    if (!hasDirectDspPipeline) {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        (dynamicsProcessing as? DynamicsProcessing)?.let { dp ->
-          applyDynamicsProcessingBands(dp, state)
+    player?.volume = resolveSonvaPlayerVolume(usePegelOnlyMode, state)
+    if (usePegelOnlyMode) {
+      pegelCoordinator.updateEqualizerState(state)
+    } else {
+      dspAudioProcessor.updateState(state)
+      if (!hasDirectDspPipeline) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+          (dynamicsProcessing as? DynamicsProcessing)?.let { dp ->
+            applyDynamicsProcessingBands(dp, state)
+          }
         }
+        equalizer?.let { applyEqualizerBands(it, state) }
+        applyBassBoost(state)
+        applyVirtualizer(state)
       }
-      equalizer?.let { applyEqualizerBands(it, state) }
-      applyBassBoost(state)
-      applyVirtualizer(state)
     }
 
     syncVisualizerPipeline()
@@ -251,6 +304,7 @@ object MediaEngineHolder {
   }
 
   private fun attachAudioEffects(audioSessionId: Int) {
+    if (usePegelOnlyMode) return
     if (audioSessionId == 0) return
     releaseDynamicsProcessing()
     runCatching { equalizer?.release() }
@@ -928,3 +982,15 @@ object MediaEngineHolder {
     }
   }
 }
+
+/**
+ * Resolves the linear `ExoPlayer.volume`.
+ *
+ * In Pegel-only mode (`usePegelOnly = true`), `ExoPlayer.volume` is pinned to `1f` regardless of
+ * `EqualizerState.enabled` or legacy `masterVolume` (which defaults to `0.7f`), preventing an
+ * unintended -3.1 dB pre-attenuation and level jump when toggling the equalizer. Legacy
+ * `masterVolume` temporarily has no effect in Pegel mode until `EqualizerScreen` is rebuilt.
+ */
+internal fun resolveSonvaPlayerVolume(usePegelOnly: Boolean, state: EqualizerState): Float =
+  if (usePegelOnly) 1f else if (state.enabled) state.masterVolume.coerceIn(0f, 1f) else 1f
+
