@@ -42,7 +42,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 
-private val Context.sonvaDataStore: DataStore<Preferences> by preferencesDataStore(name = "sonva_prefs")
+internal val Context.sonvaDataStore: DataStore<Preferences> by preferencesDataStore(name = "sonva_prefs")
 
 enum class StartupDestination {
   SPLASH,
